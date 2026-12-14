@@ -1,7 +1,5 @@
+import EditorLayout from './components/layout/EditorLayout'
+
 export default function App() {
-  return (
-    <main>
-      <h1>Snapdeck</h1>
-    </main>
-  )
+  return <EditorLayout />
 }
