@@ -16,7 +16,7 @@ interface Props {
   busy: boolean
   onPan: (pan: CanvasViewport['pan']) => void
   onSelect: (id: string | null) => void
-  onMove: (id: string, position: Transform['position']) => void
+  onTransform: (id: string, transform: Transform, label: string) => void
   onOpen: () => void
   onImport: (file: File) => void
   children: ReactNode
@@ -26,19 +26,20 @@ type Drag = {
   pointerId: number
   x: number
   y: number
-} & ({ kind: 'pan'; origin: CanvasViewport['pan'] } | { kind: 'layer'; layer: Layer; scale: number })
+} & ({ kind: 'pan'; origin: CanvasViewport['pan'] } | { kind: 'layer' | 'resize'; layer: Layer; scale: number })
 
 export default function CanvasWorkspace({
   document, baseline, images, selectedId, viewport, panTool, busy,
-  onPan, onSelect, onMove, onOpen, onImport, children,
+  onPan, onSelect, onTransform, onOpen, onImport, children,
 }: Props) {
   const surface = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const beforeCanvas = useRef<HTMLCanvasElement>(null)
+  const handle = useRef<HTMLButtonElement>(null)
   const drag = useRef<Drag | null>(null)
   const [area, setArea] = useState({ width: 0, height: 0 })
   const [split, setSplit] = useState(50)
-  const [moving, setMoving] = useState<{ id: string; position: Transform['position'] } | null>(null)
+  const [moving, setMoving] = useState<{ id: string; transform: Transform } | null>(null)
   const hasLayers = document.layers.length > 0
   const comparison = hasLayers && baseline
   const frames = { width: Math.max(document.width, baseline?.width ?? 0), height: Math.max(document.height, baseline?.height ?? 0) }
@@ -46,9 +47,13 @@ export default function CanvasWorkspace({
   const scale = fit * viewport.zoom
   const selected = !comparison && document.layers.find((layer) => layer.id === selectedId && layer.visible)
   const selection = selected && (moving?.id === selected.id
-    ? { ...selected, transform: { ...selected.transform, position: moving.position } }
+    ? { ...selected, transform: moving.transform }
     : selected)
   const selectionMatrix = selection && new DOMMatrix().scaleSelf(scale).multiplySelf(layerMatrix(selection))
+
+  const handlePoint = selection && selectionMatrix && selectionMatrix.transformPoint({
+    x: selection.transform.dimensions.width, y: selection.transform.dimensions.height,
+  })
 
   useEffect(() => {
     const element = surface.current
@@ -67,7 +72,7 @@ export default function CanvasWorkspace({
     renderDocument(context, moving ? {
       ...document,
       layers: document.layers.map((layer) => layer.id === moving.id
-        ? { ...layer, transform: { ...layer.transform, position: moving.position } }
+        ? { ...layer, transform: moving.transform }
         : layer),
     } : document, images)
   }, [document, images, moving])
@@ -78,10 +83,13 @@ export default function CanvasWorkspace({
   }, [comparison, images])
 
   function begin(event: PointerEvent<HTMLDivElement>) {
-    if (event.button !== 0 || (event.target instanceof HTMLElement && event.target.closest('button'))) return
+    if (event.button !== 0 || drag.current) return
+    if (event.target instanceof HTMLElement && event.target.closest('button') && event.target !== handle.current) return
     const start = { pointerId: event.pointerId, x: event.clientX, y: event.clientY }
     if (panTool) {
       drag.current = { ...start, kind: 'pan', origin: viewport.pan }
+    } else if (event.target === handle.current && selected && !selected.locked) {
+      drag.current = { ...start, kind: 'resize', layer: selected, scale }
     } else if (!comparison && event.target === canvas.current && canvas.current) {
       const rect = canvas.current.getBoundingClientRect()
       const layer = layerAt(document.layers, (event.clientX - rect.left) / scale, (event.clientY - rect.top) / scale)
@@ -101,11 +109,24 @@ export default function CanvasWorkspace({
       return
     }
 
-    const origin = active.layer.transform.position
-    const position = { x: origin.x + dx / active.scale, y: origin.y + dy / active.scale }
+    const original = active.layer.transform
+    let transform: Transform
+    if (active.kind === 'resize') {
+      const inverse = layerMatrix(active.layer).inverse()
+      const { width, height } = original.dimensions
+      const localX = (inverse.a * dx + inverse.c * dy) / active.scale
+      const localY = (inverse.b * dx + inverse.d * dy) / active.scale
+      const factor = 1 + 2 * (localX * width + localY * height) / (width ** 2 + height ** 2)
+      const limit = (value: number) => Math.min(8, Math.max(0.01, value * factor))
+      transform = { ...original, scale: { x: limit(original.scale.x), y: limit(original.scale.y) } }
+    } else {
+      const origin = original.position
+      transform = { ...original, position: { x: origin.x + dx / active.scale, y: origin.y + dy / active.scale } }
+    }
+
     if (commit) {
-      if (dx || dy) onMove(active.layer.id, position)
-    } else setMoving({ id: active.layer.id, position })
+      if (dx || dy) onTransform(active.layer.id, transform, active.kind === 'resize' ? 'Scale layer' : 'Move layer')
+    } else setMoving({ id: active.layer.id, transform })
   }
 
   function cancel(event: PointerEvent<HTMLDivElement>) {
@@ -158,6 +179,18 @@ export default function CanvasWorkspace({
               ...selection.transform.dimensions,
               transform: selectionMatrix.toString(),
             }} />}
+            {selected && !selected.locked && !panTool && handlePoint && (
+              <button ref={handle} type="button" className="scale-handle" aria-label="Scale selected layer"
+                title="Drag to scale, or use arrow keys" style={{ left: handlePoint.x, top: handlePoint.y }}
+                onKeyDown={(event) => {
+                  if (!['ArrowUp', 'ArrowRight', 'ArrowDown', 'ArrowLeft'].includes(event.key)) return
+                  event.preventDefault()
+                  const factor = event.key === 'ArrowUp' || event.key === 'ArrowRight' ? 1.05 : 1 / 1.05
+                  const transform = selected.transform
+                  const limit = (value: number) => Math.min(8, Math.max(0.01, value * factor))
+                  onTransform(selected.id, { ...transform, scale: { x: limit(transform.scale.x), y: limit(transform.scale.y) } }, 'Scale layer')
+                }} />
+            )}
           </div>
         ) : (
           <div className="empty-canvas">

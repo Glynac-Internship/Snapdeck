@@ -8,6 +8,7 @@ interface Props {
   document: EditorDocument
   layer: Layer | undefined
   image: LoadedImage | undefined
+  onCropCanvas: (x: number, y: number, width: number, height: number) => void
   onResize: (width: number, height: number) => void
   onEdit: (label: string, edit: (layer: Layer) => Layer) => void
 }
@@ -52,7 +53,7 @@ function CropForm({ layer, image, onEdit }: { layer: ImageLayer; image: LoadedIm
   )
 }
 
-export default function TransformPanel({ document, layer, image, onResize, onEdit }: Props) {
+export default function TransformPanel({ document, layer, image, onResize, onEdit, onCropCanvas }: Props) {
   function transform(label: string, edit: (transform: Transform) => Transform) {
     onEdit(label, (current) => ({ ...current, transform: edit(current.transform) }))
   }
@@ -72,15 +73,46 @@ export default function TransformPanel({ document, layer, image, onResize, onEdi
         <h3>Canvas size</h3>
         <form key={`${document.width}:${document.height}`} className="control-form" onSubmit={(event) => {
           const { width, height } = dimensions(event)
-          onResize(width, height)
+          const ratio = String(new FormData(event.currentTarget).get('ratio'))
+          if (ratio === 'free') {
+            onResize(width, height)
+            return
+          }
+          const original = image?.asset ?? document
+          const [x, y] = ratio === 'original' ? [original.width, original.height] : ratio.split(':').map(Number)
+          const units = Math.max(1, Math.min(Math.round(width / x), Math.floor(8192 / Math.max(x, y))))
+          if (ratio === 'original') onResize(width, Math.max(1, Math.round(width * y / x)))
+          else onResize(units * x, units * y)
         }}>
           <div className="field-grid">
             <label>Width<input name="width" type="number" min="1" max="8192" defaultValue={document.width} required /></label>
             <label>Height<input name="height" type="number" min="1" max="8192" defaultValue={document.height} required /></label>
           </div>
+          <label>Aspect ratio<select name="ratio">
+            <option value="free">Free</option><option value="original">Original</option>
+            <option>1:1</option><option>4:3</option><option>16:9</option><option>9:16</option>
+          </select></label>
           <button className="button secondary" type="submit">Resize canvas</button>
         </form>
       </section>
+      {document.layers.length > 0 && <section className="panel-section">
+        <h3>Crop canvas</h3>
+        <form key={`${document.width}:${document.height}`} className="control-form" onSubmit={(event) => {
+          const size = dimensions(event)
+          const data = new FormData(event.currentTarget)
+          const x = Number(data.get('x'))
+          const y = Number(data.get('y'))
+          onCropCanvas(x, y, Math.min(size.width, document.width - x), Math.min(size.height, document.height - y))
+        }}>
+          <div className="field-grid">
+            <label>Left<input name="x" type="number" min="0" max={document.width - 1} defaultValue="0" required /></label>
+            <label>Top<input name="y" type="number" min="0" max={document.height - 1} defaultValue="0" required /></label>
+            <label>Width<input name="width" type="number" min="1" max={document.width} defaultValue={document.width} required /></label>
+            <label>Height<input name="height" type="number" min="1" max={document.height} defaultValue={document.height} required /></label>
+          </div>
+          <button className="button secondary">Crop canvas</button>
+        </form>
+      </section>}
       {layer?.type === 'image' && !layer.locked && image && (
         <section className="panel-section">
           <h3>Crop image</h3>

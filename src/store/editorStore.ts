@@ -14,6 +14,8 @@ export interface EditorState {
   commit: (label: string, edit: (document: EditorDocument) => EditorDocument) => void
   editLayer: (id: string, label: string, edit: (layer: Layer) => Layer) => void
   importLayer: (layer: Layer) => void
+  restore: (document?: EditorDocument, baseline?: EditorDocument) => void
+  goTo: (position: number) => void
   undo: () => void
   redo: () => void
 }
@@ -48,6 +50,20 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       baseline: document.layers.some((current) => current.type === 'image') ? baseline ?? next : next,
       history: recordEdit(history, document, next, 'Import image'),
       selectedId: layer.id,
+    }
+  }),
+  restore: (document, baseline) => set({
+    document: document ?? { ...DEFAULT_CANVAS_SETTINGS, layers: [] },
+    baseline: baseline ?? null,
+    history: EMPTY_HISTORY,
+    selectedId: document?.layers.at(-1)?.id ?? null,
+  }),
+  goTo: (position) => set(({ history, document }) => {
+    const entries = [...history.past, ...history.future.toReversed()]
+    const index = Math.max(0, Math.min(position, entries.length))
+    return {
+      document: index === 0 ? entries[0]?.before ?? document : entries[index - 1].after,
+      history: { past: entries.slice(0, index), future: entries.slice(index).reverse() },
     }
   }),
   undo: () => set(({ history }) => stepHistory(history, 'undo') ?? {}),

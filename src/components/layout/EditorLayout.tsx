@@ -9,12 +9,17 @@ import {
 } from '../../constants'
 import AdjustmentsPanel from '../../features/adjustments/AdjustmentsPanel'
 import CanvasWorkspace from '../../features/canvas/CanvasWorkspace'
-import { downloadPng } from '../../features/export/exportImage'
+import ExportDialog from '../../features/export/ExportDialog'
+import ProjectDialog from '../../features/projects/ProjectDialog'
+import { openProject, saveProject } from '../../features/projects/projectRepository'
+import { downloadImage } from '../../features/export/exportImage'
+import LayerControls from '../../features/layers/LayerControls'
 import LayersPanel from '../../features/layers/LayersPanel'
 import TransformPanel from '../../features/transforms/TransformPanel'
 import { loadImage } from '../../lib/imageLoader'
 import type { LoadedImage } from '../../lib/imageLoader'
 import { useEditorStore } from '../../store/editorStore'
+import type { EditorDocument, Project } from '../../types/document'
 import type { ImageAdjustments, ImageLayer, Layer } from '../../types/layer'
 
 const percentage = new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 1 })
@@ -27,7 +32,7 @@ const panels = [
 ] as const
 
 export default function EditorLayout() {
-  const { document, baseline, history, selectedId, select, commit, editLayer, importLayer, undo, redo } = useEditorStore()
+  const { document, baseline, history, selectedId, select, commit, editLayer, importLayer, restore, goTo, undo, redo } = useEditorStore()
   const images = useRef(new Map<string, LoadedImage>())
   const picker = useRef<HTMLInputElement>(null)
   const importing = useRef(false)
@@ -35,7 +40,14 @@ export default function EditorLayout() {
   const [notice, setNotice] = useState('')
   const [tool, setTool] = useState<'select' | 'pan'>('select')
   const [panel, setPanel] = useState<(typeof panels)[number]['id']>('adjust')
-  const [dark, setDark] = useState(false)
+  const [dark, setDark] = useState(() => {
+    try { return localStorage.getItem('snapdeck-theme') === 'dark' } catch { return false }
+  })
+  const [dialog, setDialog] = useState<'projects' | 'export' | null>(null)
+  const [project, setProject] = useState<Project | null>(null)
+  const [savedDocument, setSavedDocument] = useState<EditorDocument | null>(null)
+  const dirty = savedDocument ? savedDocument !== document : history.past.length > 0
+  const canCompare = !!baseline && document.layers.length > 0
   const [viewport, setViewport] = useState(DEFAULT_VIEWPORT)
   const [comparing, setComparing] = useState(false)
   const [preview, setPreview] = useState<{ id: string; adjustments: ImageAdjustments } | null>(null)
@@ -52,9 +64,27 @@ export default function EditorLayout() {
     function keyboard(event: KeyboardEvent) {
       const target = event.target
       const editing = target instanceof HTMLElement && (target.matches('input, textarea, select') || target.isContentEditable)
-      if (editing) return
+      if (editing || dialog) return
+      if (!event.metaKey && !event.ctrlKey && !event.altKey) {
+        if (event.key === 'Delete' || (event.key === 'Backspace' && target === window.document.body)) {
+          if (!selected || selected.locked) return
+          event.preventDefault()
+          commit('Delete layer', (current) => ({ ...current, layers: current.layers.filter((layer) => layer.id !== selected.id) }))
+        }
+        if (event.key === '0') setViewport(DEFAULT_VIEWPORT)
+        if (['+', '=', '-'].includes(event.key)) {
+          event.preventDefault()
+          setViewport((current) => ({
+            ...current, zoom: Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, current.zoom * (event.key === '-' ? 0.8 : 1.25))),
+          }))
+        }
+      }
       if ((event.metaKey || event.ctrlKey) && !event.altKey) {
         const key = event.key.toLowerCase()
+        if (key === 's') {
+          event.preventDefault()
+          setDialog('projects')
+        }
         if (key === 'o') {
           event.preventDefault()
           picker.current?.click()
@@ -68,7 +98,7 @@ export default function EditorLayout() {
     }
     window.addEventListener('keydown', keyboard)
     return () => window.removeEventListener('keydown', keyboard)
-  }, [undo, redo])
+  }, [commit, dialog, redo, selected, undo])
 
   useEffect(() => {
     const loaded = images.current
@@ -153,8 +183,8 @@ export default function EditorLayout() {
   }
 
   function resize(width: number, height: number) {
-    if (width * height > 24_000_000) {
-      setNotice('Choose a canvas size under 24 megapixels.')
+    if (width > 8192 || height > 8192 || width * height > 24_000_000) {
+      setNotice('Choose a canvas under 24 megapixels with sides up to 8,192 pixels.')
       return
     }
     setNotice('')
@@ -163,13 +193,53 @@ export default function EditorLayout() {
       : { ...current, width, height })
   }
 
-  async function exportPng() {
+  function replaceWorkspace(next: Project | null, loaded: LoadedImage[] = []) {
+    for (const image of images.current.values()) image.bitmap.close()
+    images.current.clear()
+    for (const image of loaded) images.current.set(image.asset.id, image)
+    const contents = next && { width: next.width, height: next.height, background: next.background, layers: next.layers }
+    restore(contents ?? undefined, next?.baseline)
+    setProject(next)
+    setSavedDocument(contents)
+    setPreview(null)
+    setComparing(false)
+    setViewport(DEFAULT_VIEWPORT)
     setNotice('')
-    try {
-      await downloadPng(document, images.current)
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : 'Export failed.')
+  }
+
+  function confirmReplace() {
+    return !dirty || window.confirm('Replace this workspace and discard unsaved changes?')
+  }
+
+  async function save(name: string) {
+    const now = new Date().toISOString()
+    const next = {
+      ...document, id: project?.id ?? crypto.randomUUID(), name, schemaVersion: 1,
+      baseline: baseline ?? undefined, createdAt: project?.createdAt ?? now, updatedAt: now,
     }
+    await saveProject(next, images.current)
+    setProject(next)
+    setSavedDocument(document)
+  }
+
+  async function reopen(id: string) {
+    if (!confirmReplace()) throw new Error('Your current workspace is still open.')
+    const { project: next, assets } = await openProject(id)
+    const results = await Promise.allSettled(assets.map(async (asset) => ({
+      asset, bitmap: await createImageBitmap(asset.original),
+    })))
+    const loaded = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : [])
+    if (loaded.length !== assets.length) {
+      loaded.forEach(({ bitmap }) => bitmap.close())
+      throw new Error('A saved image could not be decoded.')
+    }
+    replaceWorkspace(next, loaded)
+  }
+
+  function toggleTheme() {
+    const next = !dark
+    setDark(next)
+    try { localStorage.setItem('snapdeck-theme', next ? 'dark' : 'light') } catch { /* Browser storage may be unavailable. */ }
   }
 
   return (
@@ -185,13 +255,14 @@ export default function EditorLayout() {
           <button className="icon-button" disabled={!history.past.length} onClick={undo} title="Undo" aria-label="Undo"><Undo2 size={19} /></button>
           <button className="icon-button" disabled={!history.future.length} onClick={redo} title="Redo" aria-label="Redo"><Redo2 size={19} /></button>
         </div>
-        <button className="button compare-button" disabled={!baseline || !document.layers.length} aria-pressed={comparing}
+        <button className="button compare-button" disabled={!canCompare} aria-pressed={comparing}
           onClick={() => setComparing((value) => !value)}><Columns2 size={16} /> <span>Before / After</span></button>
         <div className="header-actions">
+          <button className="button secondary projects-button" aria-label="Projects" title={project?.name ?? 'Projects'} onClick={() => setDialog('projects')} disabled={busy}>{project?.name ?? 'Projects'}</button>
           <button className="icon-button" aria-label={dark ? 'Use light theme' : 'Use dark theme'} title={dark ? 'Use light theme' : 'Use dark theme'}
-            onClick={() => setDark((value) => !value)}>{dark ? <Sun size={18} /> : <Moon size={18} />}</button>
+            onClick={toggleTheme}>{dark ? <Sun size={18} /> : <Moon size={18} />}</button>
           <button className="button secondary" disabled={busy} onClick={() => picker.current?.click()}><ImagePlus size={17} /> <span>Import</span></button>
-          <button className="button primary" disabled={!document.layers.length} onClick={() => void exportPng()}><Download size={17} /> <span>Export PNG</span></button>
+          <button className="button primary" disabled={!document.layers.length} onClick={() => setDialog('export')}><Download size={17} /> <span>Export</span></button>
         </div>
       </header>
       {notice && <div className="notice" role="alert">{notice}<button className="button quiet" onClick={() => setNotice('')}>Dismiss</button></div>}
@@ -202,12 +273,12 @@ export default function EditorLayout() {
               onClick={() => { setPreview(null); setPanel(id) }}><Icon size={20} /> {label}</button>
           ))}
         </nav>
-        <CanvasWorkspace document={displayedDocument} baseline={comparing ? baseline : null} images={images.current}
+        <CanvasWorkspace document={displayedDocument} baseline={comparing && canCompare ? baseline : null} images={images.current}
           selectedId={selectedId} viewport={viewport} panTool={tool === 'pan'} busy={busy}
           onSelect={selectLayer} onOpen={() => picker.current?.click()} onImport={(file) => void open(file)}
           onPan={(pan) => setViewport((current) => ({ ...current, pan }))}
-          onMove={(id, position) => editLayer(id, 'Move layer', (layer) => layer.locked
-            ? layer : { ...layer, transform: { ...layer.transform, position } })}>
+          onTransform={(id, transform, label) => editLayer(id, label, (layer) => layer.locked
+            ? layer : { ...layer, transform })}>
           <footer className="workspace-footer">
             <div className="canvas-tools" role="group" aria-label="Canvas tools">
               <button className="icon-button" title="Select" aria-label="Select" aria-pressed={tool === 'select'} onClick={() => setTool('select')}><MousePointer2 size={17} /></button>
@@ -232,7 +303,15 @@ export default function EditorLayout() {
               onPreview={(adjustments) => setPreview(adjustments && imageLayer ? { id: imageLayer.id, adjustments } : null)} />}
             {panel === 'transform' && <TransformPanel document={document} layer={selected}
               image={imageLayer ? images.current.get(imageLayer.assetId) : undefined}
-              onResize={resize} onEdit={editSelected} />}
+              onResize={resize} onEdit={editSelected} onCropCanvas={(x, y, width, height) => {
+                commit('Crop canvas', (current) => ({
+                  ...current, width, height, layers: current.layers.map((layer) => ({
+                    ...layer, transform: { ...layer.transform, position: {
+                      x: layer.transform.position.x - x, y: layer.transform.position.y - y,
+                    } },
+                  })),
+                }))
+              }} />}
             {panel === 'layers' && <>
               <div className="layer-actions">
                 <button className="button secondary" onClick={() => addLayer('text')}><Type size={16} /> Add text</button>
@@ -241,26 +320,38 @@ export default function EditorLayout() {
               <LayersPanel layers={document.layers} selectedId={selectedId} onSelect={selectLayer} onEdit={editLayer} />
             </>}
             {panel === 'history' && <section className="panel-section">
-              {history.past.length === 0
+              {history.past.length + history.future.length === 0
                 ? <p className="muted">Edits appear here as you work.</p>
-                : <ol className="edit-list">{history.past.toReversed().map(({ id, label }) => <li key={id}>{label}</li>)}</ol>}
+                : <ol className="edit-list">
+                  <li><button className="button quiet" aria-current={!history.past.length ? 'step' : undefined} onClick={() => goTo(0)}>Start</button></li>
+                  {[...history.past, ...history.future.toReversed()].map(({ id, label }, index) =>
+                    <li key={id}><button className="button quiet" aria-current={history.past.length === index + 1 ? 'step' : undefined}
+                      onClick={() => goTo(index + 1)}>{label}</button></li>)}
+                </ol>}
             </section>}
-            {panel === 'layers' && selected?.type === 'text' && (
-              <section className="panel-section">
-                <h3>Text content</h3>
-                <form key={`${selected.id}:${selected.content}`} className="control-form" onSubmit={(event) => {
-                  event.preventDefault()
-                  const content = String(new FormData(event.currentTarget).get('content') ?? '')
-                  editSelected('Edit text', (layer) => layer.type === 'text' && layer.content !== content ? { ...layer, content } : layer)
-                }}>
-                  <input aria-label="Layer text" name="content" defaultValue={selected.content} disabled={selected.locked} required />
-                  <button className="button secondary" disabled={selected.locked}>Apply text</button>
-                </form>
-              </section>
-            )}
+            {panel === 'layers' && selected && <LayerControls layer={selected} onEdit={editSelected}
+              first={document.layers[0]?.id === selected.id} last={document.layers.at(-1)?.id === selected.id}
+              onDelete={() => commit('Delete layer', (current) => ({
+                ...current, layers: current.layers.filter((layer) => layer.id !== selected.id),
+              }))}
+              onReorder={(direction) => commit('Reorder layer', (current) => {
+                const index = current.layers.findIndex((layer) => layer.id === selected.id)
+                const destination = index + direction
+                if (index < 0 || destination < 0 || destination >= current.layers.length) return current
+                const layers = [...current.layers]
+                const [layer] = layers.splice(index, 1)
+                layers.splice(destination, 0, layer)
+                return { ...current, layers }
+              })} />}
           </div>
         </aside>
       </main>
+      {dialog === 'projects' && <ProjectDialog name={project?.name ?? 'Untitled project'} onSave={save} onOpen={reopen}
+        onClose={() => setDialog(null)} onNew={() => {
+          if (confirmReplace()) { replaceWorkspace(null); setDialog(null) }
+        }} />}
+      {dialog === 'export' && <ExportDialog width={document.width} height={document.height} onClose={() => setDialog(null)}
+        onExport={(options) => downloadImage(document, images.current, options, project?.name ?? 'snapdeck')} />}
     </div>
   )
 }
